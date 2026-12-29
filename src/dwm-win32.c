@@ -66,7 +66,12 @@
 #define debug(...) eprint(false, __VA_ARGS__)
 #endif
 
-#define die(...) if (TRUE) { eprint(true, __VA_ARGS__); eprint(true, L"Win32 Last Error: %d", GetLastError()); cleanup(NULL); exit(EXIT_FAILURE); }
+#define die(...) do { DWORD last_error = GetLastError(); eprint(true, __VA_ARGS__); if (last_error) eprint(true, L"Win32 Last Error: %lu", (unsigned long)last_error); cleanup(NULL); exit(EXIT_FAILURE); } while (0)
+
+#define MANAGED_PROP L"dwm-win32-managed"
+#define STYLE_PROP   L"dwm-win32-orig-style"
+#define EXSTYLE_PROP L"dwm-win32-orig-exstyle"
+#define HIDDEN_PROP  L"dwm-win32-hidden"
 
 #define EVENT_OBJECT_CLOAKED 0x8017
 #define EVENT_OBJECT_UNCLOAKED 0x8018
@@ -176,6 +181,10 @@ static void restack(void);
 static BOOL CALLBACK scan(HWND hwnd, LPARAM lParam);
 static void setborder(Client *c, bool border);
 static void setvisibility(HWND hwnd, bool visibility);
+static void restorewindow(HWND hwnd);
+static void recoverwindows(void);
+static BOOL CALLBACK recoverproc(HWND hwnd, LPARAM lParam);
+static LONG WINAPI crashexceptionfilter(EXCEPTION_POINTERS *ep);
 static void setlayout(const Arg *arg);
 static void setmfact(const Arg *arg);
 static void setup(lua_State *L, HINSTANCE hInstance);
@@ -216,6 +225,9 @@ static Client *sel = NULL;
 static Client *stack = NULL;
 static Layout *lt[] = { NULL, NULL };
 static UINT shellhookid;    /* Window Message id */
+static bool cleaned_up = false;
+static bool quitting = false;
+static bool colors_saved = false;
 
 /* configuration, allows nested code to access above variables */
 #include "config.h"
@@ -239,13 +251,24 @@ applyrules(Client *c) {
     /* rule matching */
     for (i = 0; i < LENGTH(rules); i++) {
         r = &rules[i];
-        if ((!r->title || wcsstr(getclienttitle(c->hwnd), r->title))
-        && (!r->class || wcsstr(getclientclassname(c->hwnd), r->class))
-        && (!r->processname || wcsstr(getclientprocessname(c->hwnd), r->processname))) {
-            c->isfloating = r->isfloating;
-            c->ignoreborder = r->ignoreborder;
-            c->tags |= r->tags & TAGMASK ? r->tags & TAGMASK : tagset[seltags]; 
+        if (r->title) {
+            const wchar_t *title = getclienttitle(c->hwnd);
+            if (!title || !wcsstr(title, r->title))
+                continue;
         }
+        if (r->class) {
+            const wchar_t *classname = getclientclassname(c->hwnd);
+            if (!classname || !wcsstr(classname, r->class))
+                continue;
+        }
+        if (r->processname) {
+            const wchar_t *processname = getclientprocessname(c->hwnd);
+            if (!processname || !wcsstr(processname, r->processname))
+                continue;
+        }
+        c->isfloating = r->isfloating;
+        c->ignoreborder = r->ignoreborder;
+        c->tags |= r->tags & TAGMASK ? r->tags & TAGMASK : tagset[seltags];
     }
     if (!c->tags)
         c->tags = tagset[seltags];
@@ -253,9 +276,11 @@ applyrules(Client *c) {
 
 void
 arrange(void) {
+    if (quitting)
+        return;
     showhide(stack);
     focus(NULL);
-    if (lt[sellt]->arrange)
+    if (lt[sellt] && lt[sellt]->arrange)
         lt[sellt]->arrange();
     restack();
 }
@@ -277,8 +302,12 @@ buttonpress(unsigned int button, POINTS *point) {
     unsigned int i, x, click;
     Arg arg = {0};
 
+    if (!barhwnd)
+        return;
     /* XXX: hack */
     dc.hdc = GetWindowDC(barhwnd);
+    if (!dc.hdc)
+        return;
 
     i = x = 0;
 
@@ -294,8 +323,11 @@ buttonpress(unsigned int button, POINTS *point) {
     else
         click = ClkWinTitle;
 
-    if (GetKeyState(VK_SHIFT) < 0)
+    if (GetKeyState(VK_SHIFT) < 0) {
+        ReleaseDC(barhwnd, dc.hdc);
+        dc.hdc = NULL;
         return;
+    }
 
     for (i = 0; i < LENGTH(buttons); i++) {
         if (click == buttons[i].click && buttons[i].func && buttons[i].button == button
@@ -304,47 +336,69 @@ buttonpress(unsigned int button, POINTS *point) {
             break;
         }
     }
+
+    ReleaseDC(barhwnd, dc.hdc);
+    dc.hdc = NULL;
 }
 
 void
 cleanup(lua_State *L) {
     int i;
-    Arg a = {.ui = ~0};
-    Layout foo = { L"", NULL };
+    HWND hwnd;
+
+    if (cleaned_up)
+        return;
+    cleaned_up = true;
+    quitting = true;
 
     if (barhwnd)
         KillTimer(barhwnd, 1);
-    
-    for (i = 0; i < LENGTH(keys); i++) {
-        UnregisterHotKey(dwmhwnd, i);
+
+    if (dwmhwnd) {
+        for (i = 0; i < (int)LENGTH(keys); i++)
+            UnregisterHotKey(dwmhwnd, i);
+        if (IsWindow(dwmhwnd))
+            DeregisterShellHookWindow(dwmhwnd);
     }
 
-    DeregisterShellHookWindow(dwmhwnd);
-
-    if (wineventhook != NULL)
+    if (wineventhook != NULL) {
         UnhookWinEvent(wineventhook);
+        wineventhook = NULL;
+    }
 
-    view(&a);
-    lt[sellt] = &foo;
     while (stack)
         unmanage(stack);
 
-    SetSysColors(LENGTH(colorwinelements), colorwinelements, colors[0]); 
+    if (colors_saved) {
+        SetSysColors(LENGTH(colorwinelements), colorwinelements, colors[0]);
+        colors_saved = false;
+    }
 
-    DestroyWindow(dwmhwnd);
+    if (dwmhwnd) {
+        if (IsWindow(dwmhwnd))
+            DestroyWindow(dwmhwnd);
+        dwmhwnd = NULL;
+    }
 
-    HWND hwnd;
+    if (barhwnd) {
+        if (IsWindow(barhwnd))
+            DestroyWindow(barhwnd);
+        barhwnd = NULL;
+    }
+
     hwnd = FindWindowW(L"Shell_TrayWnd", NULL);
     if (hwnd)
-        setvisibility(hwnd, TRUE);
+        setvisibility(hwnd, showexploreronstart ? TRUE : FALSE);
 
-    if (font)
+    if (font) {
         DeleteObject(font);
+        font = NULL;
+    }
 
-	if (L) {
-		lua_close(L);
-		L = NULL;
-	}
+    if (L) {
+        lua_close(L);
+        L = NULL;
+    }
 }
 
 void
@@ -370,7 +424,11 @@ detachstack(Client *c) {
 
 void
 drawbar(void) {
+    if (!barhwnd)
+        return;
     dc.hdc = GetWindowDC(barhwnd);
+    if (!dc.hdc)
+        return;
 
     dc.h = bh;
 
@@ -417,16 +475,16 @@ drawbar(void) {
         /* Draw Date Time */
         timer = time(NULL);
         localtime_s(&date, &timer);
-        wcsftime(localtimestr, 255, clockfmt, &date);
+        wcsftime(localtimestr, LENGTH(localtimestr) - 1, clockfmt, &date);
 
         if (showutcclock) {
             timer = time(NULL);
             gmtime_s(&date, &timer);
-            wcsftime(utctimestr, 255, clockfmt, &date);
+            wcsftime(utctimestr, LENGTH(utctimestr) - 1, clockfmt, &date);
 
-            swprintf(timestr, sizeof(timestr), L"%ls | UTC: %ls", localtimestr, utctimestr);
+            swprintf(timestr, LENGTH(timestr), L"%ls | UTC: %ls", localtimestr, utctimestr);
         } else {
-            swprintf(timestr, sizeof(localtimestr), L"%ls", localtimestr);
+            swprintf(timestr, LENGTH(timestr), L"%ls", localtimestr);
         }
 
         dc.w = TEXTW(timestr);
@@ -441,10 +499,11 @@ drawbar(void) {
             drawsquare(sel->isfixed, sel->isfloating, false, dc.sel);
         }
         else
-            drawtext(NULL, dc.norm, false);
+            drawtext(L"", dc.norm, false);
     }
 
     ReleaseDC(barhwnd, dc.hdc);
+    dc.hdc = NULL;
 }
 
 void
@@ -452,14 +511,18 @@ drawsquare(bool filled, bool empty, bool invert, unsigned long col[ColLast]) {
     static int size = 5;
     RECT r = { .left = dc.x + 1, .top = dc.y + 1, .right = dc.x + size, .bottom = dc.y + size };
 
+    if (!dc.hdc)
+        return;
     HBRUSH brush = CreateSolidBrush(col[invert ? ColBG : ColFG]);
-    SelectObject(dc.hdc, brush);
+    if (!brush)
+        return;
+    HGDIOBJ oldbrush = SelectObject(dc.hdc, brush);
 
-    if (filled) {
+    if (filled || empty)
         FillRect(dc.hdc, &r, brush);
-    } else if (empty) {
-        FillRect(dc.hdc, &r, brush);
-    }
+
+    if (oldbrush && oldbrush != HGDI_ERROR)
+        SelectObject(dc.hdc, oldbrush);
     DeleteObject(brush);
 }
 
@@ -467,14 +530,26 @@ void
 drawtext(const wchar_t *text, unsigned long col[ColLast], bool invert) {
     RECT r = { .left = dc.x, .top = dc.y, .right = dc.x + dc.w, .bottom = dc.y + dc.h };
 
+    if (!dc.hdc)
+        return;
+    if (!text)
+        text = L"";
+
     HPEN pen = CreatePen(PS_SOLID, borderpx, selbordercolor);
     HBRUSH brush = CreateSolidBrush(col[invert ? ColFG : ColBG]);
-    SelectObject(dc.hdc, pen);
-    SelectObject(dc.hdc, brush);
-    FillRect(dc.hdc, &r, brush);
+    HGDIOBJ oldpen = pen ? SelectObject(dc.hdc, pen) : NULL;
+    HGDIOBJ oldbrush = brush ? SelectObject(dc.hdc, brush) : NULL;
+    if (brush)
+        FillRect(dc.hdc, &r, brush);
 
-    DeleteObject(brush);
-    DeleteObject(pen);
+    if (oldbrush && oldbrush != HGDI_ERROR)
+        SelectObject(dc.hdc, oldbrush);
+    if (oldpen && oldpen != HGDI_ERROR)
+        SelectObject(dc.hdc, oldpen);
+    if (brush)
+        DeleteObject(brush);
+    if (pen)
+        DeleteObject(pen);
 
     SetBkMode(dc.hdc, TRANSPARENT);
     SetTextColor(dc.hdc, col[invert ? ColBG : ColFG]);
@@ -483,29 +558,36 @@ drawtext(const wchar_t *text, unsigned long col[ColLast], bool invert) {
         font = CreateFontW(fontsize, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, fontname);
         if (!font)
             font = (HFONT)GetStockObject(SYSTEM_FONT);
-        }
-    SelectObject(dc.hdc, font);
+    }
+    HGDIOBJ oldfont = SelectObject(dc.hdc, font);
 
     DrawTextW(dc.hdc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    if (oldfont && oldfont != HGDI_ERROR)
+        SelectObject(dc.hdc, oldfont);
 }
 
 void
 eprint(bool premortem, const wchar_t *errstr, ...) {
-    va_list ap;
+    va_list ap, ap2;
     int num_of_chars;
     wchar_t* buffer = NULL;
     size_t buffer_num_of_chars;
     wchar_t program_name[] = L"dwm-win32: ";
 
-    va_start(ap, errstr);
+    if (!errstr)
+        return;
 
-    num_of_chars = _vscwprintf(errstr, ap);
-    if (num_of_chars == -1) {
+    va_start(ap, errstr);
+    va_copy(ap2, ap);
+    num_of_chars = _vscwprintf(errstr, ap2);
+    va_end(ap2);
+    if (num_of_chars < 0) {
         OutputDebugStringW(L"_vscwprintf failed in eprint");
         goto cleanup;
     }
 
-    buffer_num_of_chars = wcslen(program_name) + num_of_chars + 1;
+    buffer_num_of_chars = wcslen(program_name) + (size_t)num_of_chars + 1;
     buffer = (wchar_t*)calloc(buffer_num_of_chars, sizeof(wchar_t));
     if (buffer == NULL) {
         OutputDebugStringW(L"calloc failed in eprint");
@@ -517,8 +599,9 @@ eprint(bool premortem, const wchar_t *errstr, ...) {
         goto cleanup;
     }
 
-    if (vswprintf(buffer + wcslen(program_name), num_of_chars + 1, errstr, ap) < 0) {
+    if (vswprintf(buffer + wcslen(program_name), (size_t)num_of_chars + 1, errstr, ap) < 0) {
         OutputDebugStringW(L"vswprintf failed in eprint");
+        buffer[0] = L'\0';
         goto cleanup;
     }
 
@@ -530,7 +613,7 @@ eprint(bool premortem, const wchar_t *errstr, ...) {
 cleanup:
     if (buffer != NULL)
         free(buffer);
-    
+
     va_end(ap);
 }
 
@@ -587,6 +670,9 @@ focusstack(const Arg *arg) {
 Client *
 managechildwindows(Client *p) {
     Client *c, *t;
+
+    if (!p)
+        return NULL;
     EnumChildWindows(p->hwnd, scan, 0);
     /* remove all child windows which were not part
      * of the enumeration above.
@@ -629,14 +715,20 @@ getclient(HWND hwnd) {
 LPWSTR
 getclientclassname(HWND hwnd) {
     static wchar_t buf[500];
-    GetClassNameW(hwnd, buf, sizeof buf);
+    buf[0] = L'\0';
+    if (!hwnd)
+        return buf;
+    GetClassNameW(hwnd, buf, (int)LENGTH(buf));
     return buf;
 }
 
 LPWSTR
 getclienttitle(HWND hwnd) {
     static wchar_t buf[500];
-    GetWindowTextW(hwnd, buf, sizeof buf);
+    buf[0] = L'\0';
+    if (!hwnd)
+        return buf;
+    GetWindowTextW(hwnd, buf, (int)LENGTH(buf));
     return buf;
 }
 
@@ -645,8 +737,13 @@ getclientprocessname(HWND hwnd) {
     DWORD processid = 0;
     DWORD buf_size = MAX_PATH;
     static wchar_t buf[MAX_PATH];
+    buf[0] = L'\0';
+    if (!hwnd)
+        return NULL;
     GetWindowThreadProcessId(hwnd, &processid);
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, processid);
+    if (!processid)
+        return NULL;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processid);
     if (hProc) {
         if (QueryFullProcessImageNameW(hProc, 0, buf, &buf_size)) {
             CloseHandle(hProc);
@@ -840,6 +937,15 @@ manage(HWND hwnd) {
 
     c->ignoreborder = iscloaked(hwnd);
 
+    {
+        LONG orig_style = GetWindowLongW(hwnd, GWL_STYLE);
+        LONG orig_exstyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetPropW(hwnd, MANAGED_PROP, (HANDLE)1);
+        SetPropW(hwnd, STYLE_PROP, (HANDLE)(INT_PTR)orig_style);
+        SetPropW(hwnd, EXSTYLE_PROP, (HANDLE)(INT_PTR)orig_exstyle);
+        RemovePropW(hwnd, HIDDEN_PROP);
+    }
+
     debug(L" window style: %d\n", wi.dwStyle);
     debug(L"     minimize: %d\n", wi.dwStyle & WS_MINIMIZEBOX);
     debug(L"     maximize: %d\n", wi.dwStyle & WS_MAXIMIZEBOX);
@@ -957,7 +1063,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_CREATE:
             break;
         case WM_CLOSE:
-            cleanup(NULL);
+            DestroyWindow(hwnd);
             break;
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -984,7 +1090,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                         debug(L"window created: %s\n", getclienttitle((HWND)lParam));
                         if (!c && ismanageable((HWND)lParam)) {
                             c = manage((HWND)lParam);
-                            managechildwindows(c);
+                            if (c)
+                                managechildwindows(c);
                             arrange();
                         }
                         break;
@@ -1003,12 +1110,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                         debug(L" window activated: %s || %d\n", c ? getclienttitle(c->hwnd) : L"unknown", (HWND)lParam);
                         if (c) {
                             Client *t = sel;
+                            HWND t_hwnd = t ? t->hwnd : NULL;
                             managechildwindows(c);
+                            c = getclient((HWND)lParam);
+                            if (!c)
+                                break;
                             setselected(c);
                             /* check if the previously selected 
                              * window got minimized
                              */
-                            if (t && (t->isminimized = IsIconic(t->hwnd))) {
+                            if (t && getclient(t_hwnd) == t && (t->isminimized = IsIconic(t->hwnd))) {
                                 debug(L" active window got minimized: %s\n", getclienttitle(t->hwnd));
                                 arrange();
                             }
@@ -1026,7 +1137,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                               */
                             if (ismanageable((HWND)lParam)) {
                                 c = manage((HWND)lParam);
-                                managechildwindows(c);
+                                if (c)
+                                    managechildwindows(c);
                                 setselected(c);
                                 arrange();
                             }
@@ -1052,7 +1164,8 @@ wineventproc(HWINEVENTHOOK heventhook, DWORD event, HWND hwnd, LONG object, LONG
     case EVENT_OBJECT_UNCLOAKED:
         if (!c && ismanageable(hwnd)) {
             c = manage(hwnd);
-            managechildwindows(c);
+            if (c)
+                managechildwindows(c);
             setselected(c);
             arrange();
         }
@@ -1104,6 +1217,8 @@ drawborder(Client *c, COLORREF color) {
 
 void
 setborder(Client *c, bool border) {
+    if (!c || !c->hwnd || !IsWindow(c->hwnd))
+        return;
     if (!c->ignoreborder) {
         if (border) {
             SetWindowLong(c->hwnd, GWL_STYLE, (GetWindowLong(c->hwnd, GWL_STYLE) | (WS_CAPTION | WS_SIZEBOX)));
@@ -1122,7 +1237,67 @@ setborder(Client *c, bool border) {
 
 void
 setvisibility(HWND hwnd, bool visibility) {
+    if (!hwnd || !IsWindow(hwnd))
+        return;
     SetWindowPos(hwnd, 0, 0, 0, 0, 0, (visibility ? SWP_SHOWWINDOW : SWP_HIDEWINDOW) | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+}
+
+void
+restorewindow(HWND hwnd) {
+    HANDLE styleProp, exstyleProp;
+    bool changed = false;
+
+    if (!hwnd || !IsWindow(hwnd))
+        return;
+    styleProp = GetPropW(hwnd, STYLE_PROP);
+    exstyleProp = GetPropW(hwnd, EXSTYLE_PROP);
+    if (styleProp) {
+        SetWindowLongW(hwnd, GWL_STYLE, (LONG)(INT_PTR)styleProp);
+        changed = true;
+    }
+    if (exstyleProp) {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, (LONG)(INT_PTR)exstyleProp);
+        changed = true;
+    }
+    if (changed)
+        SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+    RemovePropW(hwnd, STYLE_PROP);
+    RemovePropW(hwnd, EXSTYLE_PROP);
+    RemovePropW(hwnd, MANAGED_PROP);
+    RemovePropW(hwnd, HIDDEN_PROP);
+}
+
+BOOL CALLBACK
+recoverproc(HWND hwnd, LPARAM lParam) {
+    (void)lParam;
+    if (GetPropW(hwnd, MANAGED_PROP)) {
+        BOOL hidden = GetPropW(hwnd, HIDDEN_PROP) != NULL;
+        restorewindow(hwnd);
+        if (hidden)
+            setvisibility(hwnd, true);
+    }
+    if (GetParent(hwnd) == NULL)
+        EnumChildWindows(hwnd, recoverproc, 0);
+    return TRUE;
+}
+
+void
+recoverwindows(void) {
+    EnumWindows(recoverproc, 0);
+}
+
+LONG WINAPI
+crashexceptionfilter(EXCEPTION_POINTERS *ep) {
+    HWND tray;
+    (void)ep;
+    if (colors_saved) {
+        recoverwindows();
+        SetSysColors(LENGTH(colorwinelements), colorwinelements, colors[0]);
+        tray = FindWindowW(L"Shell_TrayWnd", NULL);
+        if (tray)
+            setvisibility(tray, showexploreronstart ? TRUE : FALSE);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 void
@@ -1142,7 +1317,7 @@ void
 setmfact(const Arg *arg) {
     float f;
 
-    if (!arg || !lt[sellt]->arrange)
+    if (!arg || !lt[sellt] || !lt[sellt]->arrange)
         return;
     f = arg->f < 1.0 ? arg->f + mfact : arg->f - 1.0;
     if (f < 0.1 || f > 0.9)
@@ -1183,29 +1358,38 @@ void load_user_script(lua_State *L) {
 }
 
 static int lua_panic_handler(lua_State *L) {
-	void *ud = NULL;
-	lua_getallocf(L, &ud);
-	if (ud) {
-		const char *msg = NULL;
-		if (lua_type(L, -1) == LUA_TSTRING)
-			msg = lua_tostring(L, -1);
-        die(msg);
-	}
-	return 0;
+    const char *msg = NULL;
+
+    if (lua_type(L, -1) == LUA_TSTRING)
+        msg = lua_tostring(L, -1);
+    if (msg) {
+        OutputDebugStringA(msg);
+        OutputDebugStringA("\n");
+        MessageBoxA(NULL, msg, "dwm-win32 lua error",
+            MB_ICONERROR | MB_SETFOREGROUND | MB_OK);
+    }
+    cleanup(NULL);
+    exit(EXIT_FAILURE);
+    return 0;
 }
 
 void
 setup(lua_State *L, HINSTANCE hInstance) {
-	lua_atpanic(L, &lua_panic_handler);
-	DwmState *state = (DwmState*)malloc(sizeof(DwmState));
-	state->hInstance = hInstance;
-	luaopen_dwmlibs(L, state);
-	load_user_script(L);
-
     unsigned int i;
+    DwmState *state;
+    HWND hwnd;
+    WNDCLASSEXW winClass;
 
     lt[0] = &layouts[0];
     lt[1] = &layouts[1 % LENGTH(layouts)];
+
+	lua_atpanic(L, &lua_panic_handler);
+	state = (DwmState*)malloc(sizeof(DwmState));
+    if (!state)
+        die(L"Could not allocate DwmState");
+	state->hInstance = hInstance;
+	luaopen_dwmlibs(L, state);
+	load_user_script(L);
 
     /* init appearance */
 
@@ -1219,14 +1403,14 @@ setup(lua_State *L, HINSTANCE hInstance) {
     /* save colors so we can restore them in cleanup */
     for (i = 0; i < LENGTH(colorwinelements); i++)
         colors[0][i] = GetSysColor(colorwinelements[i]);
-    
+    colors_saved = true;
+    SetUnhandledExceptionFilter(crashexceptionfilter);
+
     SetSysColors(LENGTH(colorwinelements), colorwinelements, colors[1]); 
     
-    HWND hwnd = FindWindowW(L"Shell_TrayWnd", NULL);
+    hwnd = FindWindowW(L"Shell_TrayWnd", NULL);
     if (hwnd)
         setvisibility(hwnd, showexploreronstart);
-
-    WNDCLASSEXW winClass;
 
     winClass.cbSize = sizeof(WNDCLASSEXW);
     winClass.style = 0;
@@ -1251,6 +1435,7 @@ setup(lua_State *L, HINSTANCE hInstance) {
 
     updategeom();
 
+    recoverwindows();
     EnumWindows(scan, 0);
 
     setupbar(hInstance);
@@ -1309,17 +1494,25 @@ setupbar(HINSTANCE hInstance) {
         NULL
     );
 
+    if (!barhwnd)
+        die(L"Error creating bar window");
+
     /* calculate width of the largest layout symbol */
     dc.hdc = GetWindowDC(barhwnd);
-    HFONT font = (HFONT)GetStockObject(SYSTEM_FONT); 
-    SelectObject(dc.hdc, font);
+    if (dc.hdc) {
+        HFONT stockfont = (HFONT)GetStockObject(SYSTEM_FONT);
+        HGDIOBJ oldfont = SelectObject(dc.hdc, stockfont);
 
-    for (blw = i = 0; LENGTH(layouts) > 1 && i < LENGTH(layouts); i++) {
-         w = TEXTW(layouts[i].symbol);
-        blw = MAX(blw, w);
+        for (blw = i = 0; LENGTH(layouts) > 1 && i < LENGTH(layouts); i++) {
+             w = TEXTW(layouts[i].symbol);
+            blw = MAX(blw, w);
+        }
+
+        if (oldfont && oldfont != HGDI_ERROR)
+            SelectObject(dc.hdc, oldfont);
+        ReleaseDC(barhwnd, dc.hdc);
+        dc.hdc = NULL;
     }
-
-    ReleaseDC(barhwnd, dc.hdc);
 
     PostMessage(barhwnd, WM_PAINT, 0, 0);
 
@@ -1332,27 +1525,34 @@ void
 showclientinfo(const Arg *arg) {
     HWND hwnd = GetForegroundWindow();
     wchar_t buffer[5000];
-    swprintf(buffer, sizeof(buffer), L"ClassName:  %s\nTitle:  %s\nProcessName: %s", getclientclassname(hwnd), getclienttitle(hwnd), getclientprocessname(hwnd));
+    const wchar_t *classname = getclientclassname(hwnd);
+    const wchar_t *title = getclienttitle(hwnd);
+    const wchar_t *processname = getclientprocessname(hwnd);
+    swprintf(buffer, LENGTH(buffer), L"ClassName:  %ls\nTitle:  %ls\nProcessName: %ls",
+        classname, title, processname ? processname : L"(unavailable)");
     MessageBoxW(NULL, buffer, L"dwm-win32 debug", MB_OK);
 }
 
 void
 showhide(Client *c) {
-    if (!c)
-        return;
-    /* XXX: is the order of showing / hidding important? */
-    if (!ISVISIBLE(c)) {
-        if (IsWindowVisible(c->hwnd)) {
-            c->ignore = true;
-            c->wasvisible = true;
-            setvisibility(c->hwnd, false);
-        }
-    } else {
-        if (c->wasvisible) {
-            setvisibility(c->hwnd, true);
+    for (; c; c = c->snext) {
+        if (!c->hwnd || !IsWindow(c->hwnd))
+            continue;
+        /* XXX: is the order of showing / hidding important? */
+        if (!ISVISIBLE(c)) {
+            if (IsWindowVisible(c->hwnd)) {
+                c->ignore = true;
+                c->wasvisible = true;
+                setvisibility(c->hwnd, false);
+                SetPropW(c->hwnd, HIDDEN_PROP, (HANDLE)1);
+            }
+        } else {
+            if (c->wasvisible) {
+                setvisibility(c->hwnd, true);
+                RemovePropW(c->hwnd, HIDDEN_PROP);
+            }
         }
     }
-    showhide(c->snext);
 }
 
 void
@@ -1380,10 +1580,14 @@ tag(const Arg *arg) {
 int
 textnw(const wchar_t *text, unsigned int len) {
     SIZE size;
-    GetTextExtentPoint32W(dc.hdc, text, len, &size);
+
+    if (!dc.hdc || !text)
+        return 0;
+    if (!GetTextExtentPoint32W(dc.hdc, text, len, &size))
+        return 0;
     if (size.cx > 0)
         size.cx += textmargin;
-    return size.cx;  
+    return size.cx;
 }
 
 
@@ -1494,17 +1698,16 @@ writelog(const Arg *arg) {
     fout = fopen("dwm-win32.log", "w");
     if (fout == NULL) return;
 
-    fprintf(fout, "hwnd, parent, tag, visible, classname, title\n");
+    fwprintf(fout, L"hwnd, parent, tag, visible, classname, title\n");
 
     for (c = clients; c; c = c->next) {
-        fprintf(fout, "%d,", c->hwnd);
-        fprintf(fout, "%d,", c->parent == NULL ? 0 : c->parent);
-        fprintf(fout, "%d,", c->tags);
-        fprintf(fout, "%d,", IsWindowVisible(c->hwnd));
-        fwprintf(fout, getclientclassname(c->hwnd));
-        fprintf(fout, ",");
-        fwprintf(fout, getclienttitle(c->hwnd));
-        fprintf(fout, "\n");
+        fwprintf(fout, L"%llu,%llu,%u,%d,%ls,%ls\n",
+            (unsigned long long)(INT_PTR)c->hwnd,
+            (unsigned long long)(INT_PTR)c->parent,
+            c->tags,
+            IsWindowVisible(c->hwnd) ? 1 : 0,
+            getclientclassname(c->hwnd),
+            getclienttitle(c->hwnd));
     }
 
     fclose(fout);
@@ -1512,17 +1715,26 @@ writelog(const Arg *arg) {
 
 void
 unmanage(Client *c) {
+    if (!c)
+        return;
     debug(L" unmanage %s\n", getclienttitle(c->hwnd));
-    if (c->wasvisible)
-        setvisibility(c->hwnd, true);
-    if (!c->isfloating)
-        setborder(c, true);
+    if (c->hwnd && IsWindow(c->hwnd)) {
+        restorewindow(c->hwnd);
+        if (c->wasvisible) {
+            setvisibility(c->hwnd, true);
+            RemovePropW(c->hwnd, HIDDEN_PROP);
+        }
+    }
     detach(c);
     detachstack(c);
-    if (sel == c)
-        focus(NULL);
+    if (sel == c) {
+        sel = NULL;
+        if (!quitting)
+            focus(NULL);
+    }
     free(c);
-    arrange();
+    if (!quitting)
+        arrange();
 }
 
 void
@@ -1577,11 +1789,13 @@ void
 zoom(const Arg *arg) {
     Client *c = sel;
 
-    if (!lt[sellt]->arrange || lt[sellt]->arrange == monocle || (sel && sel->isfloating))
+    if (!c || !lt[sellt] || !lt[sellt]->arrange || lt[sellt]->arrange == monocle || c->isfloating)
         return;
-    if (c == nexttiled(clients))
-        if (!c || !(c = nexttiled(c->next)))
+    if (c == nexttiled(clients)) {
+        c = nexttiled(c->next);
+        if (!c)
             return;
+    }
     detach(c);
     attach(c);
     focus(c);
@@ -1590,51 +1804,57 @@ zoom(const Arg *arg) {
 
 void
 movestack(const Arg *arg) {
-	Client *c = NULL, *p = NULL, *pc = NULL, *i;
+    Client *c = NULL, *i;
+    Client **pa, **pb;
 
-	if(arg->i > 0) {
-		/* find the client after selmon->sel */
-		for(c = sel->next; c && (!ISVISIBLE(c) || c->isfloating); c = c->next);
-		if(!c)
-			for(c = clients; c && (!ISVISIBLE(c) || c->isfloating); c = c->next);
+    if (!sel)
+        return;
+    if (arg->i > 0) {
+        for (c = sel->next; c && (!ISVISIBLE(c) || c->isfloating); c = c->next);
+        if (!c)
+            for (c = clients; c && (!ISVISIBLE(c) || c->isfloating); c = c->next);
+    } else {
+        for (i = clients; i && i != sel; i = i->next)
+            if (ISVISIBLE(i) && !i->isfloating)
+                c = i;
+        if (!c)
+            for (; i; i = i->next)
+                if (ISVISIBLE(i) && !i->isfloating)
+                    c = i;
+    }
+    if (!c || c == sel)
+        return;
 
-	}
-	else {
-		/* find the client before sel */
-		for(i = clients; i != sel; i = i->next)
-			if(ISVISIBLE(i) && !i->isfloating)
-				c = i;
-		if(!c)
-			for(; i; i = i->next)
-				if(ISVISIBLE(i) && !i->isfloating)
-					c = i;
-	}
-	/* find the client before sel and c */
-	for(i = clients; i && (!p || !pc); i = i->next) {
-		if(i->next == sel)
-			p = i;
-		if(i->next == c)
-			pc = i;
-	}
+    pa = &clients;
+    while (*pa && *pa != sel)
+        pa = &(*pa)->next;
+    pb = &clients;
+    while (*pb && *pb != c)
+        pb = &(*pb)->next;
+    if (!*pa || !*pb)
+        return;
 
-	/* swap c and sel clients in the clients list */
-	if(c && c != sel) {
-		Client *temp = sel->next==c?sel:sel->next;
-		sel->next = c->next==sel?c:c->next;
-		c->next = temp;
-
-		if(p && p != c)
-			p->next = c;
-		if(pc && pc != sel)
-			pc->next = sel;
-
-		if(sel == clients)
-			clients = c;
-		else if(c == clients)
-			clients = sel;
-
-		arrange();
-	}
+    if (*pa == c) {
+        /* should not happen because c != sel, kept for safety */
+        return;
+    }
+    if (sel->next == c) {
+        sel->next = c->next;
+        c->next = sel;
+        *pa = c;
+    } else if (c->next == sel) {
+        c->next = sel->next;
+        sel->next = c;
+        *pb = sel;
+    } else {
+        Client *sel_next = sel->next;
+        Client *c_next = c->next;
+        *pa = c;
+        *pb = sel;
+        sel->next = c_next;
+        c->next = sel_next;
+    }
+    arrange();
 }
 
 void
@@ -1651,17 +1871,38 @@ forcearrange(const Arg *arg) {
 
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nShowCmd) {
+    MSG msg;
+    HANDLE mutex;
+    lua_State *L;
+
+    (void)hPrevInstance;
+    (void)nShowCmd;
+
+    if (lpCmdLine && wcsstr(lpCmdLine, L"--quit")) {
+        HWND bar = FindWindowW(L"dwm-bar", NULL);
+        if (bar) {
+            DWORD pid = 0;
+            DWORD tid = GetWindowThreadProcessId(bar, &pid);
+            if (tid)
+                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+        return 0;
+    }
+
 	SetProcessDPIAware();
 
-    MSG msg;
-
-    HANDLE mutex = CreateMutexW(NULL, TRUE, NAME);
+    mutex = CreateMutexW(NULL, TRUE, NAME);
     if (mutex == NULL)
         die(L"Failed to create dwm-win32 mutex");
-    if (GetLastError() == ERROR_ALREADY_EXISTS)
-        die(L"dwm-win32 already running");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mutex);
+        eprint(false, L"dwm-win32 already running\n");
+        return EXIT_FAILURE;
+    }
 
-	lua_State *L = luaL_newstate();
+	L = luaL_newstate();
+    if (!L)
+        die(L"Could not create Lua state");
     setup(L, hInstance);
 
     while (GetMessage(&msg, NULL, 0, 0) > 0) {
@@ -1670,6 +1911,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     }
 
     cleanup(L);
+    CloseHandle(mutex);
 
     return msg.wParam;
 }

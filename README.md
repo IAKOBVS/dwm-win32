@@ -146,8 +146,25 @@ You can install the Zig compiler by using [scoop](https://scoop.sh) as `scoop in
 build.cmd
 ```
 
-* Remove `-DNDEBUG` and `-O2 -s` from `build.cmd` to build debug version.
-* Update version in build.cmd before release
+`build.cmd` builds `dwm-win32.exe` without touching a running instance. The old
+binaries are backed up as `dwm-win32.exe.bak` (and `dwm32.exe.bak` when
+migrating from the legacy name).
+
+To build and gracefully restart a running dwm (from Windows PowerShell or WSL):
+
+```sh
+./build     # WSL: build, back up old binary, graceful stop, swap, start
+./restart   # WSL: graceful stop + start existing binary
+```
+
+On Windows use `powershell -ExecutionPolicy Bypass -File build.ps1 -Restart` or
+`powershell -ExecutionPolicy Bypass -File restart.ps1`. Restart posts `WM_QUIT`
+to the dwm bar window so cleanup restores windows/borders; if dwm is running
+elevated, the script requests elevation. `dwm-win32.exe --quit` requests a
+graceful quit. Delete `-DNDEBUG` and `-O2 -s` from `build.ps1` for debug builds;
+the version macros live in `build.ps1`.
+
+Crash reproductions live in `test/reproduce/` (`test/reproduce/run.sh`).
 
 TODO
 ====

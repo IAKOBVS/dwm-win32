@@ -1,6 +1,7 @@
 #include "display.h"
 
 #include <stdint.h>
+#include <string.h>
 
 #include <lauxlib.h>
 #include <lua.h>
@@ -28,25 +29,30 @@ luaopen_dwm_display(lua_State *L) {
 static int f_displays(lua_State *L) {
 	lua_newtable(L);
 
-	DISPLAY_DEVICE dd;
-	dd.cb = sizeof(dd);
-
 	DWORD devicenum = 0;
-
 	uint32_t index = 0;
 
-	while(EnumDisplayDevices(NULL, devicenum, &dd, 0)) {
-		if (!(dd.StateFlags && DISPLAY_DEVICE_ACTIVE)) continue;
-		DISPLAY_DEVICE newdd = {0};
-		newdd.cb = sizeof(DISPLAY_DEVICE);
+	for (;;) {
+		DISPLAY_DEVICE dd;
+		memset(&dd, 0, sizeof(dd));
+		dd.cb = sizeof(dd);
+		if (!EnumDisplayDevices(NULL, devicenum, &dd, 0))
+			break;
+		++devicenum;
+		if (!(dd.StateFlags & DISPLAY_DEVICE_ACTIVE))
+			continue;
 		DWORD monitornum = 0;
-		while(EnumDisplayDevices(dd.DeviceName, monitornum, &newdd, 0)) {
+		for (;;) {
+			DISPLAY_DEVICE newdd;
+			memset(&newdd, 0, sizeof(newdd));
+			newdd.cb = sizeof(newdd);
+			if (!EnumDisplayDevices(dd.DeviceName, monitornum, &newdd, 0))
+				break;
+			++monitornum;
 			lua_pushnumber(L, ++index);
 			lua_pushstring(L, newdd.DeviceKey);
 			lua_settable(L, -3);
-			++monitornum;
 		}
-		++devicenum;
 	}
 
 	return 1; /* number of results */
@@ -62,21 +68,27 @@ static int f_display(lua_State *L) {
 
 	const char *devicekey = lua_tostring(L, 1); /* first arg */
 
-	DISPLAY_DEVICE dd;
-	dd.cb = sizeof(dd);
-
 	DWORD devicenum = 0;
-
 	DEVMODE dm;
-
 	BOOL found = FALSE;
 
-	while(EnumDisplayDevices(NULL, devicenum, &dd, 0)) {
-		if (!(dd.StateFlags && DISPLAY_DEVICE_ACTIVE)) continue;
-		DISPLAY_DEVICE newdd = {0};
-		newdd.cb = sizeof(DISPLAY_DEVICE);
+	for (;;) {
+		DISPLAY_DEVICE dd;
+		memset(&dd, 0, sizeof(dd));
+		dd.cb = sizeof(dd);
+		if (!EnumDisplayDevices(NULL, devicenum, &dd, 0))
+			break;
+		++devicenum;
+		if (!(dd.StateFlags & DISPLAY_DEVICE_ACTIVE))
+			continue;
 		DWORD monitornum = 0;
-		while(EnumDisplayDevices(dd.DeviceName, monitornum, &newdd, 0)) {
+		for (;;) {
+			DISPLAY_DEVICE newdd;
+			memset(&newdd, 0, sizeof(newdd));
+			newdd.cb = sizeof(newdd);
+			if (!EnumDisplayDevices(dd.DeviceName, monitornum, &newdd, 0))
+				break;
+			++monitornum;
 			if (strcmp(newdd.DeviceKey, devicekey) != 0)
 				continue;
 
@@ -87,6 +99,7 @@ static int f_display(lua_State *L) {
 			lua_pushstring(L, newdd.DeviceKey);
 			lua_settable(L, -3);
 
+			memset(&dm, 0, sizeof(dm));
 			dm.dmSize = sizeof(dm);
 			dm.dmScale = sizeof(dm);
 			dm.dmDriverExtra = 0;
@@ -108,10 +121,7 @@ static int f_display(lua_State *L) {
 				lua_pushnumber(L, dm.dmPelsHeight);
 				lua_settable(L, -3);
 			}
-
-			++monitornum;
 		}
-		++devicenum;
 	}
 
 	if (!found)

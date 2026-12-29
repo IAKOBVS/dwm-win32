@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+if command -v powershell.exe >/dev/null 2>&1; then
+    ps=powershell.exe
+elif command -v pwsh.exe >/dev/null 2>&1; then
+    ps=pwsh.exe
+elif [ -x /mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe ]; then
+    ps=/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe
+else
+    echo "powershell.exe not found; run from Windows or enable WSL interop" >&2
+    exit 1
+fi
+
+script="$dir/restart.ps1"
+win_script=$(wslpath -w "$script" 2>/dev/null || printf '%s' "$script")
+exec "$ps" -NoProfile -ExecutionPolicy Bypass -File "$win_script" "$@"

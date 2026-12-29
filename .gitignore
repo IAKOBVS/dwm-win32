@@ -12,3 +12,7 @@ compile_commands.json
 
 dwm-win32.log
 zig-cache/
+
+*.exe.bak
+build/
+.dwm-elevated

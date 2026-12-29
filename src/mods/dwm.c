@@ -6,6 +6,9 @@
 #include <compat-5.3.h>
 
 #include <windows.h>
+#include <stdlib.h>
+
+#include "../win32_utf8.h"
 
 static int f_log(lua_State *L);
 
@@ -29,7 +32,7 @@ luaopen_dwm(lua_State *L) {
 	lua_settable (L, -3);
 
 	char exename[2048];
-	get_exe_filename(exename, sizeof(exename));
+	get_exe_filename(exename, (int)sizeof(exename));
 	lua_pushstring(L, "EXEFILE");
 	lua_pushstring(L, exename);
 	lua_settable (L, -3);
@@ -39,43 +42,60 @@ luaopen_dwm(lua_State *L) {
 
 int
 f_log(lua_State *L) {
-	// TODO: support utf-8
 	const char *msg = luaL_checkstring(L, 1);
-	MessageBox(NULL, msg, "dwm-win32 log", MB_OK);
+	wchar_t *wmsg = (wchar_t *)utf8_to_utf16(msg);
+	MessageBoxW(NULL, wmsg ? wmsg : L"", L"dwm-win32 log", MB_OK);
+	free(wmsg);
 	return 0;
 }
 
 void
 get_exe_filename(char *buf, int size) {
+	if (size <= 0) {
+		if (buf) buf[0] = '\0';
+		return;
+	}
 	int len = GetModuleFileName(NULL, buf, size - 1);
-	buf[len] = '\0';
+	if (len <= 0 || len >= size)
+		buf[0] = '\0';
+	else
+		buf[len] = '\0';
+}
+
+static void
+push_dwm_module(lua_State *L) {
+	lua_getfield(L, LUA_REGISTRYINDEX, "_LOADED");
+	if (!lua_istable(L, -1)) {
+		lua_pop(L, 1);
+		lua_pushnil(L);
+		return;
+	}
+	lua_getfield(L, -1, "dwm");
+	lua_remove(L, -2);
 }
 
 void
 dwm_setstate(lua_State *L, DwmState *state) {
-	lua_getglobal(L, "require");
-	lua_pushstring(L, "dwm");
-	lua_call(L, 1, 1);
-
+	push_dwm_module(L);
+	if (!lua_istable(L, -1)) {
+		lua_pop(L, 1);
+		return;
+	}
 	lua_pushstring(L, "_state");
 	lua_pushlightuserdata(L, state);
-	lua_settable (L, -3);
-
-	lua_pop(L, 1); /* pop require 'dwm' */
+	lua_settable(L, -3);
+	lua_pop(L, 1);
 }
 
 DwmState*
 dwm_getstate(lua_State *L) {
-	/* require 'dwm' */
-	lua_getglobal(L, "require");
-	lua_pushstring(L, "dwm");
-	lua_call(L, 1, 1);
-
-	/* get dwm._state value */
+	push_dwm_module(L);
+	if (!lua_istable(L, -1)) {
+		lua_pop(L, 1);
+		return NULL;
+	}
 	lua_getfield(L, -1, "_state");
 	DwmState *state = (DwmState*)lua_touserdata(L, -1);
-	lua_pop(L, 1); /* pop getfield */
-
-	lua_pop(L, 1); /* pop require 'dwm' */
+	lua_pop(L, 2);
 	return state;
 }
