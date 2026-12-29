@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$StopOnly,
-    [switch]$StartOnly
+    [switch]$StartOnly,
+    [switch]$NoBuild
 )
 
 Set-StrictMode -Version Latest
@@ -104,13 +105,30 @@ function Stop-DwmGracefully {
 }
 
 function Start-Dwm {
-    $proc = Start-Process -FilePath $Exe -WorkingDirectory $Root -PassThru
+    $stdout = Join-Path $env:TEMP 'dwm-win32.stdout.log'
+    $stderr = Join-Path $env:TEMP 'dwm-win32.stderr.log'
+    $stdin = Join-Path $env:TEMP 'dwm-win32.stdin.log'
+    if (-not (Test-Path -LiteralPath $stdin)) {
+        Set-Content -LiteralPath $stdin -Value ''
+    }
+    $proc = Start-Process -FilePath $Exe -WorkingDirectory $Root -PassThru `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -RedirectStandardInput $stdin
     Start-Sleep -Milliseconds 800
     $proc.Refresh()
     if ($proc.HasExited) {
         throw "dwm-win32 exited immediately with code $($proc.ExitCode)"
     }
     return $proc
+}
+
+if (-not ($StopOnly -or $StartOnly -or $NoBuild)) {
+    try {
+        & (Join-Path $Root 'build.ps1') -Restart
+        exit 0
+    } catch {
+        Write-Error -ErrorAction Continue "$_"
+        exit 1
+    }
 }
 
 if ($StopOnly) {

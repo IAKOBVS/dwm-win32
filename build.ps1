@@ -131,6 +131,6 @@ try {
 Write-Host "Built $Out"
 
 if ($Restart) {
-    & $RestartScript
+    & $RestartScript -NoBuild
     if ($LASTEXITCODE -ne 0) { throw 'failed to start new dwm' }
 }

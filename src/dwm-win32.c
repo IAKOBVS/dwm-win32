@@ -38,6 +38,9 @@
 #ifndef DWMWA_BORDER_COLOR
 #define DWMWA_BORDER_COLOR 34
 #endif
+#ifndef DWMWA_VISIBLE_FRAME_BORDER_THICKNESS
+#define DWMWA_VISIBLE_FRAME_BORDER_THICKNESS 37
+#endif
 #ifndef DWMWA_COLOR_DEFAULT
 #define DWMWA_COLOR_DEFAULT 0xFFFFFFFF
 #endif
@@ -125,6 +128,7 @@ struct Client {
     unsigned int tags;
     bool isminimized;
     bool isfloating;
+    bool isfullscreen;
     bool isalive;
     bool ignore;
     bool ignoreborder;
@@ -155,10 +159,20 @@ typedef struct {
     unsigned int tags;
     bool isfloating;
     bool ignoreborder;
+    bool ignore;
+    bool force;
 } Rule;
+
+typedef enum {
+    ManageSkip = 0,
+    ManageFloating,
+    ManageTiled
+} ManageKind;
 
 /* function declarations */
 static void applyrules(Client *c);
+static bool rulematch(Rule *r, HWND hwnd);
+static ManageKind classifywindow(HWND hwnd);
 static void arrange(void);
 static void attach(Client *c);
 static void attachstack(Client *c);
@@ -171,9 +185,11 @@ static void drawsquare(bool filled, bool empty, bool invert, unsigned long col[C
 static void drawtext(const wchar_t *text, unsigned long col[ColLast], bool invert);
 void drawborder(Client *c, COLORREF color);
 void eprint(bool premortem, const wchar_t *errstr, ...);
+static void fullscreen(const Arg *arg);
 static void focus(Client *c);
 static void focusstack(const Arg *arg);
 static void movestack(const Arg *arg);
+static void arrangefullscreen(void);
 static void forcearrange(const Arg *arg);
 static Client *getclient(HWND hwnd);
 LPWSTR getclientclassname(HWND hwnd);
@@ -223,6 +239,8 @@ static void updateframe(Client *c);
 static void syncframes(void);
 static void checkgeom(void);
 static LRESULT CALLBACK framehandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+static int gap_px(void);
+static void resizeg(Client *c, int x, int y, int w, int h);
 
 typedef BOOL (*RegisterShellHookWindowProc) (HWND);
 
@@ -247,6 +265,28 @@ static bool colors_saved = false;
 /* configuration, allows nested code to access above variables */
 #include "config.h"
 
+#ifndef GAPPX
+#define GAPPX 4
+#endif
+
+static int
+gap_px(void) {
+    return (int)GAPPX;
+}
+
+static void
+resizeg(Client *c, int x, int y, int w, int h) {
+    int g = gap_px();
+    int iw = w - 2 * g - 2 * c->bw;
+    int ih = h - 2 * g - 2 * c->bw;
+
+    if (iw < 0)
+        iw = 0;
+    if (ih < 0)
+        ih = 0;
+    resize(c, x + g, y + g, iw, ih);
+}
+
 /* compile-time check if all tags fit into an unsigned int bit array. */
 struct NumTags { wchar_t limitexceeded[sizeof(unsigned int) * 8 < LENGTH(tags) ? -1 : 1]; };
 
@@ -258,6 +298,26 @@ static COLORREF colors[2][LENGTH(colorwinelements)] = {
 };
 
 
+static bool
+rulematch(Rule *r, HWND hwnd) {
+    if (r->title) {
+        const wchar_t *title = getclienttitle(hwnd);
+        if (!title || !wcsstr(title, r->title))
+            return false;
+    }
+    if (r->class) {
+        const wchar_t *classname = getclientclassname(hwnd);
+        if (!classname || !wcsstr(classname, r->class))
+            return false;
+    }
+    if (r->processname) {
+        const wchar_t *processname = getclientprocessname(hwnd);
+        if (!processname || !wcsstr(processname, r->processname))
+            return false;
+    }
+    return true;
+}
+
 void
 applyrules(Client *c) {
     unsigned int i;
@@ -266,27 +326,44 @@ applyrules(Client *c) {
     /* rule matching */
     for (i = 0; i < LENGTH(rules); i++) {
         r = &rules[i];
-        if (r->title) {
-            const wchar_t *title = getclienttitle(c->hwnd);
-            if (!title || !wcsstr(title, r->title))
-                continue;
-        }
-        if (r->class) {
-            const wchar_t *classname = getclientclassname(c->hwnd);
-            if (!classname || !wcsstr(classname, r->class))
-                continue;
-        }
-        if (r->processname) {
-            const wchar_t *processname = getclientprocessname(c->hwnd);
-            if (!processname || !wcsstr(processname, r->processname))
-                continue;
-        }
+        if (r->ignore || !rulematch(r, c->hwnd))
+            continue;
         c->isfloating = r->isfloating;
         c->ignoreborder = r->ignoreborder;
         c->tags |= r->tags & TAGMASK ? r->tags & TAGMASK : tagset[seltags];
     }
     if (!c->tags)
         c->tags = tagset[seltags];
+}
+
+static void
+arrangefullscreen(void) {
+    Client *c;
+
+    for (c = clients; c; c = c->next) {
+        RECT wr, er;
+        int ml = 0, mt = 0, mr = 0, mb = 0;
+
+        if (!c->isfullscreen || !ISVISIBLE(c) || !IsWindow(c->hwnd) ||
+            !IsWindowVisible(c->hwnd))
+            continue;
+        if (GetWindowRect(c->hwnd, &wr)) {
+            if (DwmGetWindowAttribute(c->hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &er, sizeof er) != S_OK)
+                er = wr;
+            ml = er.left - wr.left;
+            mt = er.top - wr.top;
+            mr = wr.right - er.right;
+            mb = wr.bottom - er.bottom;
+        }
+        SetWindowPos(c->hwnd, HWND_TOP,
+            wx - ml, wy - mt,
+            ww + ml + mr, wh + mt + mb,
+            SWP_NOACTIVATE);
+        if (c->framehwnd && c->frameshown) {
+            ShowWindow(c->framehwnd, SW_HIDE);
+            c->frameshown = false;
+        }
+    }
 }
 
 void
@@ -297,7 +374,19 @@ arrange(void) {
     focus(NULL);
     if (lt[sellt] && lt[sellt]->arrange)
         lt[sellt]->arrange();
+    arrangefullscreen();
     restack();
+}
+
+void
+fullscreen(const Arg *arg) {
+    if (!sel)
+        return;
+    sel->isfullscreen = !sel->isfullscreen;
+    if (!sel->isfullscreen && sel->isfloating)
+        resize(sel, sel->x, sel->y, sel->w, sel->h);
+    arrange();
+    focus(sel);
 }
 
 void
@@ -804,57 +893,69 @@ iscloaked(HWND hwnd) {
     return cloaked_val ? true : false;
 }
 
-bool
-ismanageable(HWND hwnd) {
-    if (hwnd == 0)
-        return false;
+static ManageKind
+classifywindow(HWND hwnd) {
+    unsigned int i;
+    Rule *r;
+    HWND parent;
+    DWORD pid = 0;
+    LONG style, exstyle;
+    bool matched = false;
+    bool force = false;
+    ManageKind rulekind = ManageFloating;
+    const wchar_t *classname;
+    const wchar_t *title;
+    RECT rc;
+    Client *c;
 
-    if (getclient(hwnd))
-        return true;
+    if (hwnd == 0 || !IsWindow(hwnd))
+        return ManageSkip;
+    c = getclient(hwnd);
+    if (c)
+        return c->isfloating ? ManageFloating : ManageTiled;
 
-    HWND parent = GetParent(hwnd);    
-    int style = GetWindowLong(hwnd, GWL_STYLE);
-    int exstyle = GetWindowLong(hwnd, GWL_EXSTYLE);
-    bool pok = (parent != 0 && ismanageable(parent));
-    bool istool = exstyle & WS_EX_TOOLWINDOW;
-    bool isapp = exstyle & WS_EX_APPWINDOW;
-    bool noactiviate = exstyle & WS_EX_NOACTIVATE;
-    const wchar_t *classname = getclientclassname(hwnd);
-    const wchar_t *title = getclienttitle(hwnd);
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId())
+        return ManageSkip;
 
-    if (pok && !getclient(parent))
-        manage(parent);
-
-    debug(L"ismanageable: %s\n", getclienttitle(hwnd));
-    debug(L"    hwnd: %d\n", hwnd);
-    debug(L"  window: %d\n", IsWindow(hwnd));
-    debug(L" visible: %d\n", IsWindowVisible(hwnd));
-    debug(L"  parent: %d\n", parent);
-    debug(L"parentok: %d\n", pok);
-    debug(L"   owner: %d\n", GetWindow(hwnd, GW_OWNER));
-    debug(L" toolwin: %d\n", istool);
-    debug(L"  appwin: %d\n", isapp);
-    debug(L"noactivate: %d\n", noactiviate);
-
-    /* XXX: should we do this? */
-    if (GetWindowTextLength(hwnd) == 0) {
-        debug(L"   title: NULL\n");
-        debug(L"  manage: false\n");
-        return false;
+    for (i = 0; i < LENGTH(rules); i++) {
+        r = &rules[i];
+        if (!rulematch(r, hwnd))
+            continue;
+        if (r->ignore)
+            return ManageSkip;
+        matched = true;
+        if (r->force)
+            force = true;
+        rulekind = r->isfloating ? ManageFloating : ManageTiled;
     }
+    if (matched && force)
+        return rulekind;
 
-    if (style & WS_DISABLED) {
-        debug(L"disabled: true\n");
-        debug(L"  manage: false\n");
-        return false;
-    }
+    if (!IsWindowVisible(hwnd))
+        return ManageSkip;
 
-    if (noactiviate)
-        return false;
+    style = GetWindowLong(hwnd, GWL_STYLE);
+    exstyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+    parent = GetParent(hwnd);
 
-    /* This is to avoid managing inactive suspended windows 10 modern apps */
+    if (style & WS_CHILD)
+        return ManageSkip;
+    if (style & WS_DISABLED)
+        return ManageSkip;
+    if (exstyle & WS_EX_NOACTIVATE)
+        return ManageSkip;
+    if (exstyle & WS_EX_TOOLWINDOW)
+        return ManageSkip;
+    if (GetWindowTextLength(hwnd) == 0)
+        return ManageSkip;
     if (iscloaked(hwnd))
-        return false;
+        return ManageSkip;
+    if (!GetWindowRect(hwnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top)
+        return ManageSkip;
+
+    classname = getclientclassname(hwnd);
+    title = getclienttitle(hwnd);
 
     if (wcsstr(classname, L"Windows.UI.Core.CoreWindow") && (
         wcsstr(title, L"Windows Shell Experience Host") ||
@@ -868,7 +969,7 @@ ismanageable(HWND hwnd) {
         wcsstr(title, L"Start") ||
         wcsstr(title, L"Windows Default Lock Screen") ||
         wcsstr(title, L"Search"))) {
-        return false;
+        return ManageSkip;
     }
 
     if (wcsstr(classname, L"ForegroundStaging") ||
@@ -876,39 +977,26 @@ ismanageable(HWND hwnd) {
         wcsstr(classname, L"Static") ||
         wcsstr(classname, L"Scrollbar") ||
         wcsstr(classname, L"Progman")) {
-        return false;
+        return ManageSkip;
     }
 
-    /*
-     *    WS_EX_APPWINDOW
-     *        Forces a top-level window onto the taskbar when 
-     *        the window is visible.
-     *
-     *    WS_EX_TOOLWINDOW
-     *        Creates a tool window; that is, a window intended 
-     *        to be used as a floating toolbar. A tool window 
-     *        has a title bar that is shorter than a normal 
-     *        title bar, and the window title is drawn using 
-     *        a smaller font. A tool window does not appear in 
-     *        the taskbar or in the dialog that appears when 
-     *        the user presses ALT+TAB. If a tool window has 
-     *        a system menu, its icon is not displayed on the 
-     *        title bar. However, you can display the system 
-     *        menu by right-clicking or by typing ALT+SPACE.
-     */
+    if (matched)
+        return rulekind;
 
-    if ((parent == 0 && IsWindowVisible(hwnd)) || pok) {
-        if ((!istool && parent == 0) || (istool && pok)) {
-            debug(L"  manage: true\n");
-            return true;
-        }
-        if (isapp && parent != 0) {
-            debug(L"  manage: true\n");
-            return true;
-        }
-    }
-    debug(L"  manage: false\n");
-    return false;
+    if (wcscmp(classname, L"#32770") == 0 || (style & WS_POPUP))
+        return ManageFloating;
+    if (parent != 0 && !(exstyle & WS_EX_APPWINDOW))
+        return ManageFloating;
+    if (!(style & WS_THICKFRAME) ||
+        !(style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)))
+        return ManageFloating;
+
+    return ManageTiled;
+}
+
+bool
+ismanageable(HWND hwnd) {
+    return classifywindow(hwnd) != ManageSkip;
 }
 
 void
@@ -921,9 +1009,14 @@ killclient(const Arg *arg) {
 Client*
 manage(HWND hwnd) {    
     Client *c = getclient(hwnd);
+    ManageKind kind;
 
     if (c)
         return c;
+
+    kind = classifywindow(hwnd);
+    if (kind == ManageSkip)
+        return NULL;
 
     debug(L" manage %s\n", getclienttitle(hwnd));
 
@@ -944,15 +1037,16 @@ manage(HWND hwnd) {
     c->iscloaked = iscloaked(hwnd);
     c->isminimized = IsIconic(hwnd);
 
-    static WINDOWPLACEMENT wp = {
-        .length = sizeof(WINDOWPLACEMENT),
-        .showCmd = SW_RESTORE,
-    };
+    if (IsWindowVisible(hwnd) && !c->isminimized) {
+        WINDOWPLACEMENT wp;
+        wp.length = sizeof(wp);
+        if (GetWindowPlacement(hwnd, &wp)) {
+            wp.showCmd = SW_RESTORE;
+            SetWindowPlacement(hwnd, &wp);
+        }
+    }
 
-    if (IsWindowVisible(hwnd) && !c->isminimized)
-        SetWindowPlacement(hwnd, &wp);
-    
-    c->isfloating = (!(wi.dwStyle & WS_MINIMIZEBOX) && !(wi.dwStyle & WS_MAXIMIZEBOX));
+    c->isfloating = (kind == ManageFloating);
 
     c->ignoreborder = iscloaked(hwnd);
 
@@ -1006,7 +1100,7 @@ monocle(void) {
     Client *c;
 
     for (c = nexttiled(clients); c; c = nexttiled(c->next)) {
-        resize(c, wx, wy, ww - 2 * c->bw, wh - 2 * c->bw);
+        resizeg(c, wx, wy, ww, wh);
     }
 }
 
@@ -1018,7 +1112,7 @@ nextchild(Client *p, Client *c) {
 
 Client *
 nexttiled(Client *c) {
-    for (; c && (c->isfloating || c->isminimized || !ISVISIBLE(c)); c = c->next);
+    for (; c && (c->isfloating || c->isminimized || c->isfullscreen || !ISVISIBLE(c)); c = c->next);
     return c;
 }
 
@@ -1331,7 +1425,7 @@ updateframe(Client *c) {
     if (!c || !c->framehwnd || !IsWindow(c->framehwnd))
         return;
 
-    if (!c->hwnd || !IsWindow(c->hwnd) || !ISVISIBLE(c) ||
+    if (!c->hwnd || !IsWindow(c->hwnd) || !ISVISIBLE(c) || c->isfullscreen ||
         !IsWindowVisible(c->hwnd) || IsIconic(c->hwnd)) {
         if (c->frameshown) {
             ShowWindow(c->framehwnd, SW_HIDE);
@@ -1375,8 +1469,23 @@ updateframe(Client *c) {
         fx != c->frame_x || fy != c->frame_y ||
         fw != c->frame_w || fh != c->frame_h;
     if (geometry_changed) {
-        HRGN outer = CreateRectRgn(0, 0, fw, fh);
-        HRGN inner = CreateRectRgn(c->bw, c->bw, c->bw + innerw, c->bw + innerh);
+        HWND above;
+        UINT borderinset = 0;
+        HRGN outer, inner;
+
+        if (DwmGetWindowAttribute(c->hwnd, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,
+                &borderinset, sizeof borderinset) != S_OK)
+            borderinset = 0;
+        if (borderinset > (UINT)(c->bw + 16) ||
+            (int)borderinset * 2 >= innerw ||
+            (int)borderinset * 2 >= innerh)
+            borderinset = 0;
+
+        outer = CreateRectRgn(0, 0, fw, fh);
+        inner = CreateRectRgn(c->bw + (int)borderinset,
+            c->bw + (int)borderinset,
+            c->bw + innerw - (int)borderinset,
+            c->bw + innerh - (int)borderinset);
         if (outer && inner) {
             CombineRgn(outer, outer, inner, RGN_DIFF);
             if (!SetWindowRgn(c->framehwnd, outer, TRUE))
@@ -1391,11 +1500,20 @@ updateframe(Client *c) {
         c->frame_w = fw;
         c->frame_h = fh;
         c->frameshown = true;
-        SetWindowPos(c->framehwnd, c->hwnd, fx, fy, fw, fh,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        above = GetWindow(c->hwnd, GW_HWNDPREV);
+        if (above == c->framehwnd) {
+            SetWindowPos(c->framehwnd, NULL, fx, fy, fw, fh,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+        } else {
+            SetWindowPos(c->framehwnd, above ? above : HWND_TOP, fx, fy, fw, fh,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
     } else {
-        SetWindowPos(c->framehwnd, c->hwnd, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        HWND above = GetWindow(c->hwnd, GW_HWNDPREV);
+        if (above != c->framehwnd) {
+            SetWindowPos(c->framehwnd, above ? above : HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -1814,24 +1932,23 @@ tile(void) {
     /* master */
     c = nexttiled(clients);
     mw = mfact * ww;
-    resize(c, wx, wy, (n == 1 ? ww : mw) - 2 * c->bw, wh - 2 * c->bw);
+    resizeg(c, wx, wy, n == 1 ? ww : (int)mw, wh);
 
     if (--n == 0)
         return;
 
     /* tile stack */
-    x = (wx + mw > c->x + c->w) ? c->x + c->w + 2 * c->bw : wx + mw;
+    x = wx + (int)mw;
     y = wy;
-    w = (wx + mw > c->x + c->w) ? wx + ww - x : ww - mw;
-    h = wh / n;
+    w = ww - (int)mw;
+    h = wh / (int)n;
     if (h < bh)
         h = wh;
 
     for (i = 0, c = nexttiled(c->next); c; c = nexttiled(c->next), i++) {
-        resize(c, x, y, w - 2 * c->bw, /* remainder */ ((i + 1 == n)
-               ? wy + wh - y - 2 * c->bw : h - 2 * c->bw));
-        if (h != wh)
-            y = c->y + HEIGHT(c);
+        int ch = (i + 1 == n) ? wy + wh - y : h;
+        resizeg(c, x, y, w, ch);
+        y += h;
     }
 }
 

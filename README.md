@@ -154,11 +154,12 @@ To build and gracefully restart a running dwm (from Windows PowerShell or WSL):
 
 ```sh
 ./build     # WSL: build, back up old binary, graceful stop, swap, start
-./restart   # WSL: graceful stop + start existing binary
+./restart   # WSL: same as ./build (rebuild then graceful restart)
 ```
 
 On Windows use `powershell -ExecutionPolicy Bypass -File build.ps1 -Restart` or
-`powershell -ExecutionPolicy Bypass -File restart.ps1`. Restart posts `WM_QUIT`
+`powershell -ExecutionPolicy Bypass -File restart.ps1`. `restart.ps1 -NoBuild`
+skips compiling and only restarts the existing binary. Restart posts `WM_QUIT`
 to the dwm bar window so cleanup restores windows/borders; if dwm is running
 elevated, the script requests elevation. `dwm-win32.exe --quit` requests a
 graceful quit. Delete `-DNDEBUG` and `-O2 -s` from `build.ps1` for debug builds;
