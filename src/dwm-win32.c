@@ -34,6 +34,13 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <winuser.h>
+
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_COLOR_DEFAULT
+#define DWMWA_COLOR_DEFAULT 0xFFFFFFFF
+#endif
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -107,10 +114,14 @@ typedef struct {
 typedef struct Client Client;
 struct Client {
     HWND hwnd;
+    HWND framehwnd;
     HWND parent;
     HWND root;
     int x, y, w, h;
-    int bw; // XXX: useless?
+    int bw;
+    int frame_x, frame_y, frame_w, frame_h;
+    COLORREF framecolor;
+    bool frameshown;
     unsigned int tags;
     bool isminimized;
     bool isfloating;
@@ -208,6 +219,10 @@ static void updategeom(void);
 static void view(const Arg *arg);
 static void zoom(const Arg *arg);
 static bool iscloaked(HWND hwnd);
+static void updateframe(Client *c);
+static void syncframes(void);
+static void checkgeom(void);
+static LRESULT CALLBACK framehandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 typedef BOOL (*RegisterShellHookWindowProc) (HWND);
 
@@ -351,8 +366,11 @@ cleanup(lua_State *L) {
     cleaned_up = true;
     quitting = true;
 
-    if (barhwnd)
+    if (barhwnd) {
         KillTimer(barhwnd, 1);
+        KillTimer(barhwnd, 2);
+        KillTimer(barhwnd, 3);
+    }
 
     if (dwmhwnd) {
         for (i = 0; i < (int)LENGTH(keys); i++)
@@ -631,6 +649,7 @@ setselected(Client *c) {
         drawborder(c, selbordercolor);
     }
     sel = c;
+    syncframes();
     drawbar();
 }
 
@@ -945,6 +964,16 @@ manage(HWND hwnd) {
         SetPropW(hwnd, EXSTYLE_PROP, (HANDLE)(INT_PTR)orig_exstyle);
         RemovePropW(hwnd, HIDDEN_PROP);
     }
+    drawborder(c, normbordercolor);
+
+    c->bw = (int)(borderpx / 2);
+    c->framecolor = (COLORREF)-1;
+    c->framehwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        L"dwm-frame", NULL,
+        WS_POPUP,
+        0, 0, 0, 0,
+        NULL, NULL, GetModuleHandleW(NULL), NULL);
 
     debug(L" window style: %d\n", wi.dwStyle);
     debug(L"     minimize: %d\n", wi.dwStyle & WS_MINIMIZEBOX);
@@ -959,12 +988,16 @@ manage(HWND hwnd) {
         
 
     if (c->isfloating && IsWindowVisible(hwnd) && !c->isminimized) {
-        debug(L" new floating window: x: %d y: %d w: %d h: %d\n", wi.rcWindow.left, wi.rcWindow.top, wi.rcWindow.right - wi.rcWindow.left, wi.rcWindow.bottom - wi.rcWindow.top);
-        resize(c, wi.rcWindow.left, wi.rcWindow.top, wi.rcWindow.right - wi.rcWindow.left, wi.rcWindow.bottom - wi.rcWindow.top);
+        RECT er;
+        if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &er, sizeof er) != S_OK)
+            er = wi.rcWindow;
+        debug(L" new floating window: x: %d y: %d w: %d h: %d\n", er.left, er.top, er.right - er.left, er.bottom - er.top);
+        resize(c, er.left - c->bw, er.top - c->bw, er.right - er.left, er.bottom - er.top);
     }
 
     attach(c);
     attachstack(c);
+    updateframe(c);
     return c;
 }
 
@@ -996,8 +1029,12 @@ quit(const Arg *arg) {
 
 void
 resize(Client *c, int x, int y, int w, int h) {
+    int ml, mt, mr, mb;
+    RECT wr, er;
+
     if (w <= 0 && h <= 0) {
         setvisibility(c->hwnd, false);
+        updateframe(c);
         return;
     }
     if (x > sx + sw)
@@ -1013,13 +1050,28 @@ resize(Client *c, int x, int y, int w, int h) {
     if (w < bh)
         w = bh;
     if (c->x != x || c->y != y || c->w != w || c->h != h) {
+        ml = mt = mr = mb = 0;
+        if (GetWindowRect(c->hwnd, &wr)) {
+            if (DwmGetWindowAttribute(c->hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &er, sizeof er) != S_OK)
+                er = wr;
+            ml = er.left - wr.left;
+            mt = er.top - wr.top;
+            mr = wr.right - er.right;
+            mb = wr.bottom - er.bottom;
+        }
         c->x = x;
         c->y = y;
         c->w = w;
         c->h = h;
         debug(L" resize %d: %s: x: %d y: %d w: %d h: %d\n", c->hwnd, getclienttitle(c->hwnd), x, y, w, h);
-        SetWindowPos(c->hwnd, HWND_TOP, c->x, c->y, c->w, c->h, SWP_NOACTIVATE);
+        SetWindowPos(c->hwnd, HWND_TOP,
+            c->x + c->bw - ml,
+            c->y + c->bw - mt,
+            c->w + ml + mr,
+            c->h + mt + mb,
+            SWP_NOACTIVATE);
     }
+    updateframe(c);
 }
 
 void
@@ -1046,12 +1098,46 @@ LRESULT CALLBACK barhandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             buttonpress(msg, &MAKEPOINTS(lParam));
             break;
         case WM_TIMER:
-            drawbar();
+            if (wParam == 1)
+                drawbar();
+            else if (wParam == 2)
+                syncframes();
+            else if (wParam == 3)
+                checkgeom();
+            break;
         default:
             return DefWindowProc(hwnd, msg, wParam, lParam); 
     }
 
     return 0;
+}
+
+
+static LRESULT CALLBACK
+framehandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            RECT r;
+            HBRUSH brush;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            GetClientRect(hwnd, &r);
+            brush = CreateSolidBrush((COLORREF)(INT_PTR)GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            if (brush) {
+                FillRect(hdc, &r, brush);
+                DeleteObject(brush);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 
@@ -1077,6 +1163,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             updategeom();
             updatebar();
             arrange();
+            break;
+        case WM_SETTINGCHANGE:
+            checkgeom();
             break;
         default:
             if (msg == shellhookid) { /* Handle the shell hook message */
@@ -1191,28 +1280,18 @@ scan(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
+static void
+setwindowbordercolor(HWND hwnd, COLORREF color) {
+    if (!hwnd || !IsWindow(hwnd))
+        return;
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color, sizeof(color));
+}
+
 void
 drawborder(Client *c, COLORREF color) {
-#if 0
-    HDC hdc = GetWindowDC(c->hwnd);
-
-#if 0
-    /* this would be another way, but it uses standard sytem colors */
-    RECT area = { .left = 0, .top = 0, .right = c->w, .bottom = c->h };
-    DrawEdge(hdc, &area, BDR_RAISEDOUTER | BDR_SUNKENINNER, BF_RECT);
-#else
-    HPEN pen = CreatePen(PS_SOLID, borderpx, color);
-    SelectObject(hdc, pen);
-    MoveToEx(hdc, 0, 0, NULL);
-    LineTo(hdc, c->w, 0);
-    LineTo(hdc, c->w, c->h);
-    LineTo(hdc, 0, c->h);
-    LineTo(hdc, 0, 0);
-    DeleteObject(pen);
-#endif
-
-    ReleaseDC(c->hwnd, hdc);
-#endif
+    if (!c || !c->hwnd)
+        return;
+    setwindowbordercolor(c->hwnd, color);
 }
 
 void
@@ -1242,6 +1321,123 @@ setvisibility(HWND hwnd, bool visibility) {
     SetWindowPos(hwnd, 0, 0, 0, 0, 0, (visibility ? SWP_SHOWWINDOW : SWP_HIDEWINDOW) | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
 }
 
+static void
+updateframe(Client *c) {
+    RECT rc, er;
+    int fx, fy, fw, fh, innerw, innerh;
+    COLORREF color;
+    bool geometry_changed;
+
+    if (!c || !c->framehwnd || !IsWindow(c->framehwnd))
+        return;
+
+    if (!c->hwnd || !IsWindow(c->hwnd) || !ISVISIBLE(c) ||
+        !IsWindowVisible(c->hwnd) || IsIconic(c->hwnd)) {
+        if (c->frameshown) {
+            ShowWindow(c->framehwnd, SW_HIDE);
+            c->frameshown = false;
+        }
+        return;
+    }
+
+    if (DwmGetWindowAttribute(c->hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &er, sizeof er) != S_OK) {
+        if (!GetWindowRect(c->hwnd, &er))
+            return;
+    }
+    rc = er;
+    innerw = rc.right - rc.left;
+    innerh = rc.bottom - rc.top;
+    if (innerw <= 0 || innerh <= 0) {
+        if (c->frameshown) {
+            ShowWindow(c->framehwnd, SW_HIDE);
+            c->frameshown = false;
+        }
+        return;
+    }
+
+    fx = rc.left - c->bw;
+    fy = rc.top - c->bw;
+    fw = innerw + 2 * c->bw;
+    fh = innerh + 2 * c->bw;
+    c->x = fx;
+    c->y = fy;
+    c->w = innerw;
+    c->h = innerh;
+
+    color = (c == sel && ISVISIBLE(c)) ? selbordercolor : normbordercolor;
+    if (color != c->framecolor) {
+        c->framecolor = color;
+        SetWindowLongPtrW(c->framehwnd, GWLP_USERDATA, (LONG_PTR)color);
+        InvalidateRect(c->framehwnd, NULL, FALSE);
+    }
+
+    geometry_changed = !c->frameshown ||
+        fx != c->frame_x || fy != c->frame_y ||
+        fw != c->frame_w || fh != c->frame_h;
+    if (geometry_changed) {
+        HRGN outer = CreateRectRgn(0, 0, fw, fh);
+        HRGN inner = CreateRectRgn(c->bw, c->bw, c->bw + innerw, c->bw + innerh);
+        if (outer && inner) {
+            CombineRgn(outer, outer, inner, RGN_DIFF);
+            if (!SetWindowRgn(c->framehwnd, outer, TRUE))
+                DeleteObject(outer);
+        } else if (outer) {
+            DeleteObject(outer);
+        }
+        if (inner)
+            DeleteObject(inner);
+        c->frame_x = fx;
+        c->frame_y = fy;
+        c->frame_w = fw;
+        c->frame_h = fh;
+        c->frameshown = true;
+        SetWindowPos(c->framehwnd, c->hwnd, fx, fy, fw, fh,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else {
+        SetWindowPos(c->framehwnd, c->hwnd, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+static void
+syncframes(void) {
+    Client *c;
+    for (c = clients; c; c = c->next)
+        updateframe(c);
+}
+
+static void
+getworkarea(int *x, int *y, int *w, int *h) {
+    RECT wa;
+    HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+
+    if (tray && IsWindowVisible(tray) && SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+        RECT tr;
+        if (GetWindowRect(tray, &tr)) {
+            if (tr.left <= wa.left && tr.right >= wa.right) {
+                if (tr.top >= wa.top && tr.top < wa.bottom)
+                    wa.bottom = tr.top;
+                else if (tr.bottom > wa.top && tr.bottom <= wa.bottom)
+                    wa.top = tr.bottom;
+            } else if (tr.top <= wa.top && tr.bottom >= wa.bottom) {
+                if (tr.left >= wa.left && tr.left < wa.right)
+                    wa.right = tr.left;
+                else if (tr.right > wa.left && tr.right <= wa.right)
+                    wa.left = tr.right;
+            }
+        }
+        *x = wa.left;
+        *y = wa.top;
+        *w = wa.right - wa.left;
+        *h = wa.bottom - wa.top;
+    } else {
+        *x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        *y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        *w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        *h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    }
+}
+
 void
 restorewindow(HWND hwnd) {
     HANDLE styleProp, exstyleProp;
@@ -1261,6 +1457,7 @@ restorewindow(HWND hwnd) {
     }
     if (changed)
         SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+    setwindowbordercolor(hwnd, (COLORREF)DWMWA_COLOR_DEFAULT);
     RemovePropW(hwnd, STYLE_PROP);
     RemovePropW(hwnd, EXSTYLE_PROP);
     RemovePropW(hwnd, MANAGED_PROP);
@@ -1428,6 +1625,16 @@ setup(lua_State *L, HINSTANCE hInstance) {
     if (!RegisterClassExW(&winClass))
         die(L"Error registering window class");
 
+    {
+        WNDCLASSW frameClass;
+        memset(&frameClass, 0, sizeof frameClass);
+        frameClass.lpfnWndProc = framehandler;
+        frameClass.hInstance = hInstance;
+        frameClass.lpszClassName = L"dwm-frame";
+        if (!RegisterClassW(&frameClass))
+            die(L"Error registering frame window class");
+    }
+
     dwmhwnd = CreateWindowExW(0, NAME, NAME, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, hInstance, NULL);
 
     if (!dwmhwnd)
@@ -1517,6 +1724,8 @@ setupbar(HINSTANCE hInstance) {
     PostMessage(barhwnd, WM_PAINT, 0, 0);
 
     SetTimer(barhwnd, 1, clock_interval, NULL);
+    SetTimer(barhwnd, 2, 100, NULL);
+    SetTimer(barhwnd, 3, 500, NULL);
 
     updatebar();
 }
@@ -1552,6 +1761,7 @@ showhide(Client *c) {
                 RemovePropW(c->hwnd, HIDDEN_PROP);
             }
         }
+        updateframe(c);
     }
 }
 
@@ -1725,6 +1935,11 @@ unmanage(Client *c) {
             RemovePropW(c->hwnd, HIDDEN_PROP);
         }
     }
+    if (c->framehwnd) {
+        if (IsWindow(c->framehwnd))
+            DestroyWindow(c->framehwnd);
+        c->framehwnd = NULL;
+    }
     detach(c);
     detachstack(c);
     if (sel == c) {
@@ -1744,23 +1959,7 @@ updatebar(void) {
 
 void
 updategeom(void) {
-    RECT wa;
-    HWND hwnd = FindWindowW(L"Shell_TrayWnd", NULL);
-    /* check if the windows taskbar is visible and adjust
-     * the workspace accordingly.
-     */
-    if (hwnd && IsWindowVisible(hwnd)) {    
-        SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
-        sx = wa.left;
-        sy = wa.top;
-        sw = wa.right - wa.left;
-        sh = wa.bottom - wa.top;
-    } else {
-        sx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        sy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        sh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    }
+    getworkarea(&sx, &sy, &sw, &sh);
 
     bx = sx;
     bh = 20; /* XXX: fixed value */
@@ -1773,6 +1972,19 @@ updategeom(void) {
     /* bar position */
     by = showbar ? (topbar ? wy - bh : wy + wh) : -bh;
     debug(L"updategeom: %d x %d\n", ww, wh);
+}
+
+static void
+checkgeom(void) {
+    int x, y, w, h;
+
+    getworkarea(&x, &y, &w, &h);
+    if (x != sx || y != sy || w != sw || h != sh) {
+        updategeom();
+        if (barhwnd)
+            updatebar();
+        arrange();
+    }
 }
 
 void
